@@ -289,46 +289,63 @@ class RelationshipCandidate:
 # 5. DATA PROFILER
 # --------------------------------------------------
 
+
 class DataProfiler:
 
     def __init__(self, database_engine):
         self.engine = database_engine
-        self.metadata = MetaData()
 
     def profile_candidate(self, candidate):
 
+        # Create fresh metadata for this candidate.
+        metadata = MetaData()
+
+        # Dynamically reflect source table.
         source_table = Table(
             candidate["source_table"],
-            self.metadata,
+            metadata,
             schema=candidate["source_schema"],
-            autoload_with=self.engine)
+            autoload_with=self.engine
+        )
 
+        # Dynamically reflect target table.
         target_table = Table(
             candidate["target_table"],
-            self.metadata,
+            metadata,
             schema=candidate["target_schema"],
             autoload_with=self.engine
         )
 
-        source_column = source_table.c[candidate["source_column"]]
+        # Get source and target columns.
+        source_column = source_table.c[
+            candidate["source_column"]
+        ]
 
-        target_column = target_table.c[candidate["target_column"]]
+        target_column = target_table.c[
+            candidate["target_column"]]
 
-        # Count distinct, non-null source values.
+        # 1. Count distinct source values.
         source_count_query = select(
             func.count(func.distinct(source_column))
-        ).where(source_column.is_not(None))
+        ).where(
+            source_column.is_not(None)
+        )
 
-        # Count distinct, non-null target values.
+        # 2. Count distinct target values.
         target_count_query = select(
             func.count(func.distinct(target_column))
-        ).where(target_column.is_not(None))
+        ).where(
+            target_column.is_not(None)
+        )
 
-        # Count all non-null target rows.
+        # 3. Count all non-null target rows.
         target_rows_query = select(
-            func.count()).select_from(target_table).where(target_column.is_not(None))
+            func.count()
+        ).select_from(target_table).where(
+            target_column.is_not(None)
+        )
 
-        # Find distinct source values that exist in target.
+        # 4. Check whether source values exist in target.
         matching_values = (
             select(1)
             .select_from(target_table)
@@ -337,11 +354,13 @@ class DataProfiler:
         )
 
         matching_count_query = select(
-            func.count(func.distinct(source_column))).select_from(source_table).where(
+            func.count(func.distinct(source_column))
+        ).select_from(source_table).where(
             source_column.is_not(None),
             matching_values
         )
 
+        # Execute profiling queries.
         with self.engine.connect() as connection:
 
             source_count = connection.execute(
@@ -366,6 +385,8 @@ class DataProfiler:
             "target_non_null_rows": target_rows,
             "matching_distinct_count": matching_count
         }
+
+
 
 class RelationshipVerifier:
 
@@ -404,6 +425,7 @@ class RelationshipVerifier:
 # --------------------------------------------------
 # 7. RELATIONSHIP SCORER
 # --------------------------------------------------
+
 
 class RelationshipScorer:
 
