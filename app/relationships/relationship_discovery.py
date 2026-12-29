@@ -9,77 +9,11 @@ from sqlalchemy import (
     select,
     func
 )
-
+from app.database import engine
+from app.discovery.schema_extractor import SchemaExtractor
 from app.database import engine
 
-
-# --------------------------------------------------
-# 1. SCHEMA EXTRACTOR
-# --------------------------------------------------
-
-class SchemaExtractor:
-
-    def __init__(self):
-        self.inspector = inspect(engine)
-
-    def extract_schema(self):
-
-        schema_data = {}
-
-        for schema_name in self.inspector.get_schema_names():
-
-            schema_data[schema_name] = {}
-
-            table_names = self.inspector.get_table_names(
-                schema=schema_name
-            )
-
-            for table_name in table_names:
-
-                columns = self.inspector.get_columns(
-                    table_name,
-                    schema=schema_name
-                )
-
-                primary_keys = self.inspector.get_pk_constraint(
-                    table_name,
-                    schema=schema_name
-                ).get("constrained_columns", [])
-
-                unique_columns = set()
-
-                for constraint in self.inspector.get_unique_constraints(
-                    table_name,
-                    schema=schema_name
-                ):
-                    constrained = constraint.get(
-                        "column_names", []
-                    )
-
-                    # Only single-column unique constraints
-                    # are treated as individual candidate keys.
-                    if len(constrained) == 1:
-                        unique_columns.add(constrained[0])
-
-                schema_data[schema_name][table_name] = {
-                    "columns": [
-                        {
-                            "name": column["name"],
-                            "data_type": str(column["type"]),
-                            "nullable": column["nullable"]
-                        }
-                        for column in columns
-                    ],
-                    "primary_keys": primary_keys,
-                    "unique_columns": list(unique_columns)
-                }
-
-        return schema_data
-
-
-# --------------------------------------------------
-# 2. METADATA NORMALIZER
-# --------------------------------------------------
+import re
 
 class MetadataNormalizer:
 
@@ -93,129 +27,100 @@ class MetadataNormalizer:
 
     def normalize(self, name):
 
+        name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
         name = name.replace("-", "_").lower()
 
-        return name.strip("_")
+        name = re.sub(r"_+", "_", name).strip("_")
+
+        return name
+
+    def get_tokens(self, name):
+    
+        normalized = self.normalize(name)
+        return normalized.replace("_", " ").split()
 
     def get_base_name(self, name):
-
         normalized = self.normalize(name)
 
         for suffix in self.IDENTIFIER_SUFFIXES:
-
             if normalized.endswith(suffix):
                 return normalized[:-len(suffix)]
 
         return normalized
 
     def is_identifier(self, column_name):
-
         normalized = self.normalize(column_name)
 
-        return any(
-            normalized.endswith(suffix)
-            for suffix in self.IDENTIFIER_SUFFIXES
-        )
+        return any(normalized.endswith(suffix)
+            for suffix in self.IDENTIFIER_SUFFIXES)
+
 
 
 # --------------------------------------------------
 # 3. RELATIONSHIP ANALYZER
 # --------------------------------------------------
 
+
 class RelationshipAnalyzer:
 
-    INTEGER_TYPES = {
-        "INTEGER", "INT", "BIGINT", "SMALLINT"
-    }
+    TYPE_FAMILIES = {
+        "INTEGER": {
+            "INTEGER", "INT", "INT4", "INT8",
+            "BIGINT", "SMALLINT", "SERIAL",
+            "BIGSERIAL", "SMALLSERIAL"},
 
-    TEXT_TYPES = {
-        "TEXT",
-        "VARCHAR",
-        "CHARACTER VARYING",
-        "CHAR",
-        "CHARACTER"
-    }
+        "TEXT": {
+            "TEXT", "VARCHAR", "CHARACTER VARYING",
+            "CHAR", "CHARACTER", "BPCHAR"
+        },
 
-    NUMERIC_TYPES = {
-        "NUMERIC",
-        "DECIMAL",
-        "REAL",
-        "DOUBLE PRECISION"
+        "NUMERIC": {
+            "NUMERIC", "DECIMAL", "REAL",
+            "FLOAT", "FLOAT4", "FLOAT8",
+            "DOUBLE PRECISION"
+        },
+
+        "UUID": {"UUID"},
+
+        "DATETIME": {
+            "DATE", "TIMESTAMP",
+            "TIMESTAMP WITHOUT TIME ZONE",
+            "TIMESTAMP WITH TIME ZONE"
+        },
+
+        "BOOLEAN": {"BOOLEAN", "BOOL"}
     }
 
     def get_type_family(self, data_type):
 
-        data_type = data_type.upper().split("(")[0].strip()
+        data_type = (data_type.upper().split("(")[0].strip())
 
-        if data_type in self.INTEGER_TYPES:
-            return "INTEGER"
-
-        if data_type in self.TEXT_TYPES:
-            return "TEXT"
-
-        if data_type in self.NUMERIC_TYPES:
-            return "NUMERIC"
-
-        if data_type == "UUID":
-            return "UUID"
-
-        if data_type in {"DATE", "TIMESTAMP WITHOUT TIME ZONE",
-                         "TIMESTAMP WITH TIME ZONE"}:
-            return "DATETIME"
-
-        if data_type == "BOOLEAN":
-            return "BOOLEAN"
+        for family, types in self.TYPE_FAMILIES.items():
+            if data_type in types:
+                return family
 
         return data_type
 
-    def check_data_type_compatibility(
-        self, source_column, target_column
-    ):
+    def check_data_type_compatibility(self, source_column, target_column):
 
-        source_type = self.get_type_family(
-            source_column["data_type"]
-        )
+        source_type = self.get_type_family(source_column["data_type"])
 
-        target_type = self.get_type_family(
-            target_column["data_type"]
-        )
+        target_type = self.get_type_family(target_column["data_type"])
 
         return source_type == target_type
 
     def name_similarity(self, source_name, target_name):
 
         if not source_name or not target_name:
-            return 0
+            return 0.0
+
+        source_name = source_name.lower()
+        target_name = target_name.lower()
 
         if source_name == target_name:
             return 1.0
 
-        sequence_score = SequenceMatcher(
-            None, source_name, target_name
-        ).ratio()
-
-        # Compare character bigrams as an additional signal.
-        source_bigrams = {
-            source_name[i:i + 2]
-            for i in range(len(source_name) - 1)
-        }
-
-        target_bigrams = {
-            target_name[i:i + 2]
-            for i in range(len(target_name) - 1)
-        }
-
-        if source_bigrams or target_bigrams:
-            union = source_bigrams | target_bigrams
-
-            bigram_score = (
-                len(source_bigrams & target_bigrams) / len(union)
-                if union else 0
-            )
-        else:
-            bigram_score = 0
-
-        return max(sequence_score, bigram_score)
+        return SequenceMatcher(None, source_name, target_name).ratio()
 
 
 # --------------------------------------------------
@@ -243,13 +148,9 @@ class RelationshipCandidate:
 
             for table_name, table_details in tables.items():
 
-                primary_keys = set(
-                    table_details.get("primary_keys", [])
-                )
+                primary_keys = set(table_details.get("primary_keys", []))
 
-                unique_columns = set(
-                    table_details.get("unique_columns", [])
-                )
+                unique_columns = set(table_details.get("unique_columns", []))
 
                 for column in table_details["columns"]:
 
@@ -260,20 +161,10 @@ class RelationshipCandidate:
                         "table": table_name,
                         "column": column_name,
                         "data_type": column["data_type"],
-                        "base_name": self.normalizer.get_base_name(
-                            column_name
-                        ),
-                        "is_primary_key": (
-                            column_name in primary_keys
-                        ),
-                        "is_unique": (
-                            column_name in unique_columns
-                        ),
-                        "is_identifier": (
-                            self.normalizer.is_identifier(
-                                column_name
-                            )
-                        )
+                        "base_name": self.normalizer.get_base_name(column_name),
+                        "is_primary_key": (column_name in primary_keys),
+                        "is_unique": (column_name in unique_columns),
+                        "is_identifier": (self.normalizer.is_identifier(column_name))
                     })
 
         # A target can be a declared key, a unique column,
@@ -295,15 +186,13 @@ class RelationshipCandidate:
         for target in targets:
 
             family = self.analyzer.get_type_family(
-                target["data_type"]
-            )
+                target["data_type"])
 
             name = target["base_name"]
 
             bigrams = {
                 name[i:i + 2]
-                for i in range(len(name) - 1)
-            }
+                for i in range(len(name) - 1)}
 
             # Very short names need a prefix fallback.
             if not bigrams and name:
@@ -320,9 +209,7 @@ class RelationshipCandidate:
             if not source["is_identifier"]:
                 continue
 
-            family = self.analyzer.get_type_family(
-                source["data_type"]
-            )
+            family = self.analyzer.get_type_family(source["data_type"])
 
             source_name = source["base_name"]
 
@@ -338,9 +225,7 @@ class RelationshipCandidate:
 
             for gram in source_bigrams:
 
-                for target in target_index.get(
-                    (family, gram), []
-                ):
+                for target in target_index.get((family, gram), []):
                     key = (
                         target["schema"],
                         target["table"],
@@ -354,35 +239,19 @@ class RelationshipCandidate:
             for target in possible_targets.values():
 
                 # Do not match a column to its own table.
-                if (
-                    source["schema"] == target["schema"]
-                    and source["table"] == target["table"]
-                ):
+                if (source["schema"] == target["schema"] and source["table"] == target["table"]):
                     continue
 
-                if not self.analyzer.check_data_type_compatibility(
-                    source, target
-                ):
+                if not self.analyzer.check_data_type_compatibility(source, target):
                     continue
 
-                column_score = self.analyzer.name_similarity(
-                    source_name,
-                    target["base_name"]
-                )
+                column_score = self.analyzer.name_similarity(source_name,target["base_name"])
 
-                table_name = self.normalizer.get_base_name(
-                    target["table"]
-                )
+                table_name = self.normalizer.get_base_name(target["table"])
 
-                table_score = self.analyzer.name_similarity(
-                    source_name,
-                    table_name
-                )
+                table_score = self.analyzer.name_similarity(source_name,table_name)
 
-                similarity = max(
-                    column_score,
-                    table_score
-                )
+                similarity = max(column_score,table_score)
 
                 if similarity < minimum_name_similarity:
                     continue
@@ -390,14 +259,9 @@ class RelationshipCandidate:
                 scored_targets.append((similarity, target))
 
             # Keep only the strongest name matches per source.
-            scored_targets.sort(
-                key=lambda item: item[0],
-                reverse=True
-            )
+            scored_targets.sort(key=lambda item: item[0],reverse=True)
 
-            for similarity, target in scored_targets[
-                :max_targets_per_source
-            ]:
+            for similarity, target in scored_targets[:max_targets_per_source]:
 
                 candidates.append({
                     "source_schema": source["schema"],
@@ -410,16 +274,11 @@ class RelationshipCandidate:
                     "target_column": target["column"],
                     "target_type": target["data_type"],
 
-                    "name_similarity": round(
-                        similarity * 100, 2
-                    ),
+                    "name_similarity": round(similarity * 100, 2),
 
-                    "target_is_primary_key": (
-                        target["is_primary_key"]
-                    ),
+                    "target_is_primary_key": (target["is_primary_key"]),
 
-                    "target_is_unique": (
-                        target["is_unique"]
+                    "target_is_unique": (target["is_unique"]
                     )
                 })
 
@@ -442,8 +301,7 @@ class DataProfiler:
             candidate["source_table"],
             self.metadata,
             schema=candidate["source_schema"],
-            autoload_with=self.engine
-        )
+            autoload_with=self.engine)
 
         target_table = Table(
             candidate["target_table"],
@@ -452,13 +310,9 @@ class DataProfiler:
             autoload_with=self.engine
         )
 
-        source_column = source_table.c[
-            candidate["source_column"]
-        ]
+        source_column = source_table.c[candidate["source_column"]]
 
-        target_column = target_table.c[
-            candidate["target_column"]
-        ]
+        target_column = target_table.c[candidate["target_column"]]
 
         # Count distinct, non-null source values.
         source_count_query = select(
@@ -472,10 +326,7 @@ class DataProfiler:
 
         # Count all non-null target rows.
         target_rows_query = select(
-            func.count()
-        ).select_from(target_table).where(
-            target_column.is_not(None)
-        )
+            func.count()).select_from(target_table).where(target_column.is_not(None))
 
         # Find distinct source values that exist in target.
         matching_values = (
@@ -486,8 +337,7 @@ class DataProfiler:
         )
 
         matching_count_query = select(
-            func.count(func.distinct(source_column))
-        ).select_from(source_table).where(
+            func.count(func.distinct(source_column))).select_from(source_table).where(
             source_column.is_not(None),
             matching_values
         )
@@ -516,11 +366,6 @@ class DataProfiler:
             "target_non_null_rows": target_rows,
             "matching_distinct_count": matching_count
         }
-
-
-# --------------------------------------------------
-# 6. RELATIONSHIP VERIFIER
-# --------------------------------------------------
 
 class RelationshipVerifier:
 
